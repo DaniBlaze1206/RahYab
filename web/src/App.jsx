@@ -2,25 +2,24 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Bus, Info, BellRing, X } from "lucide-react";
 import MapCanvas from "./components/MapCanvas";
 import TripPanel from "./components/TripPanel";
-import BusInfoCard from "./components/BusInfoCard";
 import AboutModal from "./components/AboutModal";
 import {
   createSimulatedBusProvider,
   findBestRoute,
 } from "./engine/transitEngine";
 import { fetchWalkingRoute } from "./services/walkRouter";
-import presets from "./data/presets.json";
 
 export default function App() {
   const providerRef = useRef(null);
   const [buses, setBuses] = useState([]);
   const [selectedBusId, setSelectedBusId] = useState(null);
+  const [focusTarget, setFocusTarget] = useState(null);
   const [aboutOpen, setAboutOpen] = useState(false);
 
   const [activePresetId, setActivePresetId] = useState(null);
   const [origin, setOrigin] = useState(null);
   const [destination, setDestination] = useState(null);
-  const [pickMode, setPickMode] = useState(null); // null | 'origin' | 'destination'
+  const [pickMode, setPickMode] = useState(null);
   const [routeMode, setRouteMode] = useState("fastest");
   const [userLocation, setUserLocation] = useState(null);
   const [alertBanner, setAlertBanner] = useState(null);
@@ -41,7 +40,6 @@ export default function App() {
     [origin, destination, buses, routeMode],
   );
 
-  // Stable key for walking endpoints ONLY (prevents re-fetching on 500ms bus ticks)
   const walkRequestKey = baseRoute
     ? [
         baseRoute.walkToStart.from.join(","),
@@ -144,10 +142,13 @@ export default function App() {
     };
   }, [baseRoute, walkPaths, walkRequestKey]);
 
-  const selectedBus = useMemo(
-    () => buses.find((b) => b.id === selectedBusId) || null,
-    [buses, selectedBusId],
-  );
+  const handleFocusBus = (busId) => {
+    setSelectedBusId(busId);
+    const target = buses.find((b) => b.id === busId);
+    if (target) {
+      setFocusTarget({ lat: target.lat, lng: target.lng, ts: Date.now() });
+    }
+  };
 
   const handleSelectPreset = (preset) => {
     setActivePresetId(preset.id);
@@ -200,13 +201,13 @@ export default function App() {
         buses={buses}
         selectedBusId={selectedBusId}
         onSelectBus={setSelectedBusId}
+        focusTarget={focusTarget}
         route={route}
         pickMode={pickMode}
         onMapPick={handleMapPick}
         userLocation={userLocation}
       />
 
-      {/* Minimal top status bar */}
       <header className="pointer-events-none fixed top-3 inset-x-3 z-[1000] flex items-center justify-between gap-2">
         <div className="pointer-events-auto flex items-center gap-2 rounded-full bg-white/95 px-3.5 py-2 shadow-md ring-1 ring-slate-200/80 backdrop-blur">
           <span className="flex h-6 w-6 items-center justify-center rounded-full bg-blue-600 text-white">
@@ -230,7 +231,6 @@ export default function App() {
         </button>
       </header>
 
-      {/* Get-Off Alert slide-down banner */}
       {alertBanner && (
         <div className="fixed top-16 left-1/2 -translate-x-1/2 z-[1050] flex w-[92%] max-w-md items-center justify-between gap-2 rounded-2xl bg-blue-700 px-4 py-3 text-xs font-bold text-white shadow-2xl">
           <div className="flex items-center gap-2">
@@ -243,10 +243,6 @@ export default function App() {
         </div>
       )}
 
-      {/* Selected bus live telemetry card */}
-      <BusInfoCard bus={selectedBus} onClose={() => setSelectedBusId(null)} />
-
-      {/* Mobile bottom sheet / desktop trip planner */}
       <TripPanel
         activePresetId={activePresetId}
         onSelectPreset={handleSelectPreset}
@@ -268,7 +264,7 @@ export default function App() {
         onInjectDelay={(busId) => providerRef.current?.injectDelay(busId, 4)}
         onResetDelays={() => providerRef.current?.resetDelays()}
         onTestGetOffAlert={handleTestGetOffAlert}
-        onFocusBus={(busId) => setSelectedBusId(busId)}
+        onFocusBus={handleFocusBus}
       />
 
       <AboutModal open={aboutOpen} onClose={() => setAboutOpen(false)} />
