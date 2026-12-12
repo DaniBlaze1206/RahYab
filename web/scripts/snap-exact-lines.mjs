@@ -114,6 +114,17 @@ const KML_LINES = [
   },
 ];
 
+const ROUTERS = {
+  car: "https://router.project-osrm.org/route/v1/driving",
+  bike: "https://routing.openstreetmap.de/routed-bike/route/v1/bike",
+  foot: "https://routing.openstreetmap.de/routed-foot/route/v1/foot",
+};
+
+const FRONTAGE_RE = /کنارگذر|کندرو|service/i;
+const ALLEY_RE = /کوچه|کوی|فرعی|بن[\s\u200c]*بست/i;
+
+const stats = { car: 0, bike: 0, foot: 0, straight: 0, mirrored: 0 };
+
 function distMeters(a, b) {
   const R = 6371000;
   const toRad = (d) => (d * Math.PI) / 180;
@@ -140,7 +151,9 @@ function bearingDeg(a, b) {
   return (toDeg(Math.atan2(y, x)) + 360) % 360;
 }
 
+// Positive meters = right of travel bearing; negative meters = left (inward toward boulevard median)
 function offsetRightByBearing(pt, bearing, meters) {
+  if (!meters) return pt;
   const rad = (bearing * Math.PI) / 180;
   const east = Math.cos(rad) * meters;
   const north = -Math.sin(rad) * meters;
@@ -250,12 +263,12 @@ function offsetPointRight(pts, idx, meters) {
   ];
 }
 
-// Shifts right ONLY where the opposite direction overlaps the same single centerline (0m on roundabouts & divided boulevards)
-function adaptiveOffsetRight(pts, oppPts, maxMeters = 3.6) {
+// Small 2.2m lane separation ONLY on single-centerline streets (0m on divided boulevards & roundabouts)
+function adaptiveOffsetRight(pts, oppPts, maxMeters = 2.2) {
   if (pts.length < 2) return pts;
   return pts.map((pt, idx) => {
     const dOpp = distToPolyline(pt, oppPts);
-    const sharedFactor = Math.max(0, Math.min(1, (8.5 - dOpp) / 5.5));
+    const sharedFactor = Math.max(0, Math.min(1, (6.5 - dOpp) / 4.5));
     if (sharedFactor <= 0.01) return pt;
     return offsetPointRight(pts, idx, sharedFactor * maxMeters);
   });
@@ -274,10 +287,9 @@ function nearestOnShape(targetPt, shape, minIdx = 0) {
   return { idx: bestIdx, dist: bestDist, pt: shape[bestIdx] };
 }
 
-// Cuts only true out-and-back U-turn/dead-end spikes without chopping real roundabout arcs
 function removeHairpinSpikes(coords) {
   let pts = coords;
-  for (let pass = 0; pass < 5; pass++) {
+  for (let pass = 0; pass < 6; pass++) {
     if (pts.length < 4) break;
     const cum = cumulativeDistances(pts);
     const cleaned = [];
@@ -288,9 +300,9 @@ function removeHairpinSpikes(coords) {
       for (let j = pts.length - 1; j >= i + 2; j--) {
         const pathDist = cum[j] - cum[i];
         if (pathDist > 900) continue;
-        if (pathDist < 50) break;
+        if (pathDist < 35) break;
         const straightDist = distMeters(pts[i], pts[j]);
-        if (straightDist <= 28 && pathDist > straightDist * 3.6) {
+        if (straightDist <= 32 && pathDist > straightDist * 3.0) {
           jumpTo = j;
           break;
         }
@@ -308,25 +320,28 @@ function removeHairpinSpikes(coords) {
 
 function appendSegment(target, seg) {
   for (const pt of seg) {
-    if (target.length > 0 && distMeters(target[target.length - 1], pt) < 4)
+    if (target.length > 0 && distMeters(target[target.length - 1], pt) < 3)
       continue;
     target.push(pt);
   }
 }
 
-async function fetchOsrmPair(a, b, bearingA = null, bearingB = null) {
+async function fetchOsrmPair(profile, a, b, bearingA = null, bearingB = null) {
+  const baseUrl = ROUTERS[profile];
   const attempts =
-    bearingA !== null && bearingB !== null ? [75, 110, null] : [null];
+    profile === "car" && bearingA !== null && bearingB !== null
+      ? [85, null]
+      : [null];
 
   for (const tol of attempts) {
     const extra =
       tol !== null
-        ? `&bearings=${bearingA},${tol};${bearingB},${tol}&radiuses=90;90`
+        ? `&bearings=${bearingA},${tol};${bearingB},${tol}&radiuses=85;85`
         : "";
+    const straightFlag = profile === "foot" ? "" : "&continue_straight=true";
     const url =
-      `https://router.project-osrm.org/route/v1/driving/` +
-      `${a[1]},${a[0]};${b[1]},${b[0]}` +
-      `?overview=full&geometries=geojson&steps=true&continue_straight=true${extra}`;
+      `${baseUrl}/${a[1]},${a[0]};${b[1]},${b[0]}` +
+      `?overview=full&geometries=geojson&steps=true${straightFlag}${extra}`;
 
     try {
       const res = await fetch(url, {
@@ -338,48 +353,86 @@ async function fetchOsrmPair(a, b, bearingA = null, bearingB = null) {
         data.routes?.[0]?.geometry?.coordinates?.length >= 2
       ) {
         const route = data.routes[0];
-        const hasRoundabout = (route.legs || []).some((leg) =>
-          (leg.steps || []).some(
-            (st) =>
-              st.maneuver?.type === "roundabout" ||
-              st.maneuver?.type === "rotary" ||
-              st.maneuver?.type === "exit roundabout",
-          ),
+        const steps = (route.legs || []).flatMap((leg) => leg.steps || []);
+        const hasRoundabout = steps.some(
+          (st) =>
+            st.maneuver?.type === "roundabout" ||
+            st.maneuver?.type === "rotary" ||
+            st.maneuver?.type === "exit roundabout",
         );
+        const pushingBike = steps.some((st) => st.mode === "pushing bike");
+
+        let frontageMeters = 0;
+        let alleyMeters = 0;
+        for (const st of steps) {
+          const name = (st.name || "").trim();
+          const dist = st.distance || 0;
+          if (dist < 12) continue;
+          if (FRONTAGE_RE.test(name)) {
+            frontageMeters += dist;
+          } else if (ALLEY_RE.test(name)) {
+            alleyMeters += dist;
+          } else if (
+            !name &&
+            dist < 420 &&
+            st.maneuver?.type !== "roundabout" &&
+            st.maneuver?.type !== "rotary"
+          ) {
+            alleyMeters += dist * 0.25;
+          }
+        }
+
         const shape = removeHairpinSpikes(
           route.geometry.coordinates.map(([lng, lat]) => [
             Number(lat.toFixed(5)),
             Number(lng.toFixed(5)),
           ]),
         );
-        return { shape, len: polylineLength(shape), hasRoundabout };
+        return {
+          profile,
+          shape,
+          len: polylineLength(shape),
+          hasRoundabout,
+          pushingBike,
+          frontageMeters: Math.round(frontageMeters),
+          alleyMeters: Math.round(alleyMeters),
+        };
       }
     } catch {
-      // retry next fallback
+      // try fallback
     }
     await sleep(220);
   }
   return null;
 }
 
-function isCleanOutboundCandidate(cand, a, b, straight) {
+function scoreOutboundCandidate(cand) {
+  return cand.len + cand.frontageMeters * 18 + cand.alleyMeters * 10;
+}
+
+function isValidRoadSegment(cand, a, b, straight) {
   if (!cand || cand.shape.length < 2) return false;
   if (
-    distMeters(a, cand.shape[0]) > 55 ||
-    distMeters(b, cand.shape[cand.shape.length - 1]) > 55
+    distMeters(a, cand.shape[0]) > 75 ||
+    distMeters(b, cand.shape[cand.shape.length - 1]) > 75
   ) {
     return false;
   }
 
-  const maxRatio = straight < 1500 ? (cand.hasRoundabout ? 1.32 : 1.18) : 1.35;
-  if (cand.len > straight * maxRatio) return false;
+  const maxRatio =
+    straight < 400
+      ? 1.65
+      : straight < 1800
+        ? cand.hasRoundabout
+          ? 1.55
+          : 1.48
+        : 1.45;
+  if (cand.len > straight * maxRatio + 50) return false;
 
   const maxAllowedDev =
-    straight < 1500
-      ? cand.hasRoundabout
-        ? Math.max(95, straight * 0.22)
-        : Math.min(90, Math.max(35, straight * 0.15))
-      : 650;
+    straight < 1800
+      ? Math.max(150, straight * 0.36)
+      : Math.max(450, straight * 0.35);
 
   for (const pt of cand.shape) {
     if (pointToSegmentDistMeters(pt, a, b) > maxAllowedDev) return false;
@@ -391,41 +444,91 @@ async function routeOutboundSegment(stopA, stopB) {
   const a = [stopA.lat, stopA.lng];
   const b = [stopB.lat, stopB.lng];
   const straight = distMeters(a, b);
-  if (straight < 25) return [a, b];
+  if (straight < 20) return [a, b];
 
   const hdg = Math.round(bearingDeg(a, b)) % 360;
-  const fwd = await fetchOsrmPair(a, b, hdg, hdg);
-  await sleep(240);
+  const revHdg = (hdg + 180) % 360;
 
-  let best = isCleanOutboundCandidate(fwd, a, b, straight) ? fwd : null;
+  let best = null;
+  const consider = (cand) => {
+    if (!isValidRoadSegment(cand, a, b, straight)) return;
+    if (!best || scoreOutboundCandidate(cand) < scoreOutboundCandidate(best)) {
+      best = cand;
+    }
+  };
 
-  if (!best || (!best.hasRoundabout && best.len > straight * 1.07)) {
-    const rev = await fetchOsrmPair(b, a, (hdg + 180) % 360, (hdg + 180) % 360);
+  // 1. Standard OSRM car routing from exact pins
+  const carFwd = await fetchOsrmPair("car", a, b, hdg, hdg);
+  await sleep(220);
+  consider(carFwd);
+
+  // 2. If it snapped onto a white frontage road (کنارگذر) or alley, nudge endpoints inward onto the yellow boulevard
+  if (!best || best.frontageMeters > 15 || best.alleyMeters > 40) {
+    const nudgePairs = [
+      [-14, -14],
+      [-22, -22],
+      [0, -16],
+      [-16, 0],
+      [0, -24],
+      [-24, 0],
+      [14, 14],
+    ];
+    for (const [sA, sB] of nudgePairs) {
+      const aNudge = offsetRightByBearing(a, hdg, sA);
+      const bNudge = offsetRightByBearing(b, hdg, sB);
+      const cand = await fetchOsrmPair("car", aNudge, bNudge, hdg, hdg);
+      await sleep(220);
+      consider(cand);
+      if (best && best.frontageMeters === 0 && best.alleyMeters === 0) break;
+    }
+  }
+
+  // 3. Reversed car check for one-way downtown avenues
+  if (
+    !best ||
+    best.frontageMeters > 15 ||
+    (!best.hasRoundabout && best.len > straight * 1.12)
+  ) {
+    const carRev = await fetchOsrmPair("car", b, a, revHdg, revHdg);
+    await sleep(220);
+    if (carRev) {
+      consider({ ...carRev, shape: [...carRev.shape].reverse() });
+    }
+  }
+
+  // 4. Bike/Foot road fallback for campus gates & bus-only downtown streets
+  if (!best) {
+    const bikeFwd = await fetchOsrmPair("bike", a, b);
     await sleep(240);
-    if (rev) {
-      const flipped = {
-        shape: [...rev.shape].reverse(),
-        len: rev.len,
-        hasRoundabout: rev.hasRoundabout,
-      };
-      if (
-        isCleanOutboundCandidate(flipped, a, b, straight) &&
-        (!best || flipped.len < best.len)
-      ) {
-        best = flipped;
-      }
+    if (bikeFwd && !bikeFwd.pushingBike) consider(bikeFwd);
+
+    if (!best) {
+      const bikeRev = await fetchOsrmPair("bike", b, a);
+      await sleep(240);
+      if (bikeRev)
+        consider({ ...bikeRev, shape: [...bikeRev.shape].reverse() });
+    }
+
+    if (!best) {
+      const footFwd = await fetchOsrmPair("foot", a, b);
+      await sleep(240);
+      consider(footFwd);
     }
   }
 
   if (best) {
+    stats[best.profile] += 1;
+    const tag =
+      best.frontageMeters > 0 ? `, کنارگذر:${best.frontageMeters}m` : "";
     console.log(
-      `    [OUT OSRM]     ${stopA.id} -> ${stopB.id} (${Math.round(straight)}m, ${(best.len / straight).toFixed(2)}x${best.hasRoundabout ? ", roundabout" : ""})`,
+      `    [OUT ${best.profile.toUpperCase().padEnd(4)}] ${stopA.id} -> ${stopB.id} (${Math.round(straight)}m, ${(best.len / straight).toFixed(2)}x${best.hasRoundabout ? ", roundabout" : ""}${tag})`,
     );
     return best.shape;
   }
 
-  console.log(
-    `    [OUT STRAIGHT] ${stopA.id} -> ${stopB.id} (${Math.round(straight)}m)`,
+  stats.straight += 1;
+  console.warn(
+    `    [OUT STRAIGHT!] ${stopA.id} -> ${stopB.id} (${Math.round(straight)}m)`,
   );
   return subdivideStraight(a, b, 45);
 }
@@ -439,16 +542,13 @@ function getOutboundSliceReversed(outShape, stopFrom, stopTo) {
   return pFrom.idx > pTo.idx ? slice.reverse() : slice;
 }
 
-// Routes RETURN legally in the true reverse direction (counter-clockwise around opposite half of roundabouts)
-// while strictly locked inside the outbound corridor so it can never bleed onto another bus line.
+// Routes RETURN legally on yellow main roads (never white کنارگذر or alleys, clean around roundabouts)
 async function buildReturnShape(revStops, outShape) {
   const outCum = cumulativeDistances(outShape);
-  const stopOutIdx = revStops.map(
-    (s) => nearestOnShape([s.lat, s.lng], outShape).idx,
-  );
+  const outProj = revStops.map((s) => nearestOnShape([s.lat, s.lng], outShape));
 
-  const isCleanReturnCandidate = (cand, fromIdx, toIdx) => {
-    if (!cand || cand.shape.length < 2) return false;
+  const evaluateReturnCandidate = (cand, fromIdx, toIdx) => {
+    if (!cand || cand.shape.length < 2) return null;
     const fromStop = revStops[fromIdx];
     const toStop = revStops[toIdx];
     const straight = distMeters(
@@ -456,78 +556,94 @@ async function buildReturnShape(revStops, outShape) {
       [toStop.lat, toStop.lng],
     );
     const outSliceLen = Math.abs(
-      outCum[stopOutIdx[fromIdx]] - outCum[stopOutIdx[toIdx]],
+      outCum[outProj[fromIdx].idx] - outCum[outProj[toIdx].idx],
     );
 
-    // Endpoints must stay near the actual stops (allows opposite side of a roundabout/boulevard)
     if (distMeters([fromStop.lat, fromStop.lng], cand.shape[0]) > 95)
-      return false;
+      return null;
     if (
       distMeters([toStop.lat, toStop.lng], cand.shape[cand.shape.length - 1]) >
       95
     )
-      return false;
+      return null;
 
-    // Must stay locked inside the outbound corridor (allows opposite half of roundabouts, blocks cross-line detours)
-    const maxCorridorDrift = straight < 2500 ? 135 : 220;
-    if (maxDistToPolyline(cand.shape, outShape) > maxCorridorDrift)
-      return false;
+    const maxCorridorDrift = straight < 2000 ? 75 : 220;
+    const maxDrift = maxDistToPolyline(cand.shape, outShape);
+    if (maxDrift > maxCorridorDrift) return null;
 
-    // Prevent extra 360° roundabout loops or multi-block one-way detours
     const maxAllowedLen = Math.max(
-      outSliceLen * 1.28 + 110,
+      outSliceLen * 1.24 + 90,
       straight * 1.38 + 60,
     );
-    if (cand.len > maxAllowedLen) return false;
+    if (cand.len > maxAllowedLen) return null;
 
-    // If jumping over an intermediate stop (e.g. a pin sitting on the outbound edge of a roundabout),
-    // the clean return route must still pass right across the street from it
     for (let k = fromIdx + 1; k < toIdx; k++) {
       const skipped = revStops[k];
-      if (distToPolyline([skipped.lat, skipped.lng], cand.shape) > 105)
-        return false;
+      if (distToPolyline([skipped.lat, skipped.lng], cand.shape) > 85)
+        return null;
     }
 
-    return true;
+    // Strongly prefer main yellow boulevards (frontageMeters === 0) over white کنارگذر lanes
+    const score =
+      cand.len +
+      maxDrift * 3.5 +
+      cand.frontageMeters * 18 +
+      cand.alleyMeters * 10;
+
+    return { ...cand, maxDrift, score };
   };
 
   const queryReturnHop = async (fromIdx, toIdx) => {
-    const aStop = revStops[fromIdx];
-    const bStop = revStops[toIdx];
-    const aRaw = [aStop.lat, aStop.lng];
-    const bRaw = [bStop.lat, bStop.lng];
+    // Anchor from the ALREADY-CLEANED yellow outbound road (not raw sidewalk KML pins)
+    // so a 12-20m right shift lands directly on the opposite yellow carriageway without overshooting to کنارگذر
+    const aBase = outProj[fromIdx].pt;
+    const bBase = outProj[toIdx].pt;
 
     const hdgA =
       Math.round(
-        bearingDeg(aRaw, [
-          revStops[Math.min(revStops.length - 1, fromIdx + 1)].lat,
-          revStops[Math.min(revStops.length - 1, fromIdx + 1)].lng,
-        ]),
-      ) % 360;
-    const hdgB =
-      Math.round(
         bearingDeg(
-          [
-            revStops[Math.max(0, toIdx - 1)].lat,
-            revStops[Math.max(0, toIdx - 1)].lng,
-          ],
-          bRaw,
+          aBase,
+          outProj[Math.min(outProj.length - 1, fromIdx + 1)].pt,
         ),
       ) % 360;
+    const hdgB =
+      Math.round(bearingDeg(outProj[Math.max(0, toIdx - 1)].pt, bBase)) % 360;
 
-    // Nudge query endpoints slightly onto the return carriageway side so OSRM snaps to the legal return lane
-    const aShifted = offsetRightByBearing(aRaw, hdgA, 14);
-    const bShifted = offsetRightByBearing(bRaw, hdgB, 14);
+    let best = null;
 
-    const cand = await fetchOsrmPair(aShifted, bShifted, hdgA, hdgB);
-    await sleep(240);
-    if (isCleanReturnCandidate(cand, fromIdx, toIdx)) return cand;
+    for (const shiftM of [14, 20, 8, 26, 0]) {
+      const aPt =
+        shiftM > 0 ? offsetRightByBearing(aBase, hdgA, shiftM) : aBase;
+      const bPt =
+        shiftM > 0 ? offsetRightByBearing(bBase, hdgB, shiftM) : bBase;
 
-    const candRaw = await fetchOsrmPair(aRaw, bRaw, hdgA, hdgB);
-    await sleep(240);
-    if (isCleanReturnCandidate(candRaw, fromIdx, toIdx)) return candRaw;
+      const cand = await fetchOsrmPair("car", aPt, bPt, hdgA, hdgB);
+      await sleep(220);
 
-    return null;
+      const scored = evaluateReturnCandidate(cand, fromIdx, toIdx);
+      if (scored && (!best || scored.score < best.score)) {
+        best = scored;
+        if (
+          best.maxDrift <= 42 &&
+          best.frontageMeters === 0 &&
+          best.alleyMeters === 0
+        ) {
+          break;
+        }
+      }
+    }
+
+    if (!best) {
+      const aPt = offsetRightByBearing(aBase, hdgA, 14);
+      const bPt = offsetRightByBearing(bBase, hdgB, 14);
+      const bikeCand = await fetchOsrmPair("bike", aPt, bPt);
+      await sleep(240);
+      if (bikeCand && !bikeCand.pushingBike) {
+        best = evaluateReturnCandidate(bikeCand, fromIdx, toIdx);
+      }
+    }
+
+    return best;
   };
 
   const inShape = [];
@@ -537,31 +653,33 @@ async function buildReturnShape(revStops, outShape) {
     let accepted = null;
     let nextI = i + 1;
 
-    // Try 2-hop first so pins sitting on the outbound edge of a roundabout never pull the return bus into the outbound arc
-    if (i + 2 < revStops.length) {
-      const hop2 = await queryReturnHop(i, i + 2);
-      if (hop2) {
-        accepted = hop2;
-        nextI = i + 2;
-        console.log(
-          `    [IN  OSRM 2HOP] ${revStops[i].id} -> (${revStops[i + 1].id}) -> ${revStops[i + 2].id}${hop2.hasRoundabout ? " [roundabout clean]" : ""}`,
-        );
-      }
-    }
+    for (const step of [3, 2, 1]) {
+      if (i + step >= revStops.length) continue;
+      const hop = await queryReturnHop(i, i + step);
+      if (!hop) continue;
 
-    if (!accepted) {
-      const hop1 = await queryReturnHop(i, i + 1);
-      if (hop1) {
-        accepted = hop1;
-        nextI = i + 1;
-        console.log(
-          `    [IN  OSRM 1HOP] ${revStops[i].id} -> ${revStops[i + 1].id}${hop1.hasRoundabout ? " [roundabout clean]" : ""}`,
-        );
+      if (hop.frontageMeters === 0 && hop.alleyMeters === 0) {
+        accepted = hop;
+        nextI = i + step;
+        break;
+      }
+
+      if (!accepted || hop.frontageMeters < accepted.frontageMeters) {
+        accepted = hop;
+        nextI = i + step;
       }
     }
 
     if (accepted) {
       appendSegment(inShape, accepted.shape);
+      stats[accepted.profile] += 1;
+      const tag =
+        accepted.frontageMeters > 0
+          ? `, کنارگذر:${accepted.frontageMeters}m`
+          : "";
+      console.log(
+        `    [IN  ${accepted.profile.toUpperCase().padEnd(4)} ${nextI - i}HOP] ${revStops[i].id} -> ${revStops[nextI].id} (drift ${Math.round(accepted.maxDrift)}m${accepted.hasRoundabout ? ", roundabout clean" : ""}${tag})`,
+      );
     } else {
       const fallbackSlice = getOutboundSliceReversed(
         outShape,
@@ -569,8 +687,9 @@ async function buildReturnShape(revStops, outShape) {
         revStops[i + 1],
       );
       appendSegment(inShape, fallbackSlice);
+      stats.mirrored += 1;
       console.log(
-        `    [IN  FALLBACK]  ${revStops[i].id} -> ${revStops[i + 1].id} (one-way street: mirrored corridor)`,
+        `    [IN  MIRROR]    ${revStops[i].id} -> ${revStops[i + 1].id} (one-way road mirrored)`,
       );
     }
 
@@ -602,29 +721,28 @@ for (const def of KML_LINES) {
     });
   }
 
-  // 1. Outbound legal road shape
   const rawOutShape = [];
   for (let i = 0; i < def.stops.length - 1; i++) {
     const seg = await routeOutboundSegment(def.stops[i], def.stops[i + 1]);
     appendSegment(rawOutShape, seg);
   }
+  const cleanOutShape = removeHairpinSpikes(rawOutShape);
 
-  // 2. Independent legal return road shape (roundabout-safe & corridor-locked)
   const revStops = [...def.stops].reverse();
-  const rawInShape = await buildReturnShape(revStops, rawOutShape);
+  const cleanInShape = await buildReturnShape(revStops, cleanOutShape);
 
-  // 3. Separate lanes ONLY on shared single-centerline streets (0m offset on roundabouts & divided roads)
-  const outShape = adaptiveOffsetRight(rawOutShape, rawInShape, 3.6);
-  const inShape = adaptiveOffsetRight(rawInShape, rawOutShape, 3.6);
+  // Subtle 2.2m lane separation ONLY on single-centerline streets (0m on divided roads & roundabouts)
+  const outShape = adaptiveOffsetRight(cleanOutShape, cleanInShape, 2.2);
+  const inShape = adaptiveOffsetRight(cleanInShape, cleanOutShape, 2.2);
 
-  // 4. Create paired opposite-side return stops strictly along the clean return road
+  // Paired opposite-side return stops strictly along the return curb of the yellow main road
   const inStopIds = [];
   let minIdx = 0;
 
   for (const s of revStops) {
     const proj = nearestOnShape([s.lat, s.lng], inShape, minIdx);
     minIdx = proj.idx;
-    const oppCurb = offsetPointRight(inShape, proj.idx, 4.5);
+    const oppCurb = offsetPointRight(inShape, proj.idx, 3.8);
     const retId = `${s.id}-R`;
     inStopIds.push(retId);
     allStops.push({
@@ -666,7 +784,7 @@ for (const def of KML_LINES) {
   });
 }
 
-// Mark transfer hubs (stops within 320m of another line)
+// Refresh transfer hub flags (stops within 320m of another line)
 const stopToGroup = new Map();
 for (const l of allLines) {
   for (const id of l.stopIds) stopToGroup.set(id, l.routeGroup);
@@ -722,6 +840,10 @@ fs.writeFileSync(
   JSON.stringify(presets, null, 2) + "\n",
 );
 
+console.log("\n--- Road-Snapping Summary ---");
 console.log(
-  `\nDone! Rebuilt ${allStops.length} stops, ${allLines.length} legal routes (roundabout-safe), and ${presets.length} presets.`,
+  `OSRM Car: ${stats.car} | OSM Bike: ${stats.bike} | OSM Foot: ${stats.foot} | Mirrored 1-way: ${stats.mirrored} | Straight Fallbacks: ${stats.straight}`,
+);
+console.log(
+  `Done! Saved ${allStops.length} stops and ${allLines.length} main-road lines.`,
 );
