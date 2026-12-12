@@ -33,17 +33,6 @@ function bearingDeg(a, b) {
   return (toDeg(Math.atan2(y, x)) + 360) % 360;
 }
 
-function offsetRightLatLng(lat, lng, bearing, meters) {
-  if (!meters) return { lat, lng };
-  const rad = (bearing * Math.PI) / 180;
-  const east = Math.cos(rad) * meters;
-  const north = -Math.sin(rad) * meters;
-  return {
-    lat: lat + north / 111320,
-    lng: lng + east / (111320 * Math.cos((lat * Math.PI) / 180)),
-  };
-}
-
 function buildCumulative(shape) {
   const cum = [0];
   for (let i = 1; i < shape.length; i++) {
@@ -191,24 +180,6 @@ export function createSimulatedBusProvider() {
     const line = LINE_MAP.get(b.lineId);
     const pos = sampleAtDistance(line.shape, line.cumDist, b.distAlong);
 
-    const oppLine = LINES.find(
-      (l) => l.routeGroup === line.routeGroup && l.direction !== line.direction,
-    );
-    let minOppDist = Infinity;
-    if (oppLine) {
-      for (const pt of oppLine.shape) {
-        const d = distMeters([pos.lat, pos.lng], pt);
-        if (d < minOppDist) minOppDist = d;
-      }
-    }
-    const sharedFactor = Math.max(0, Math.min(1, (9 - minOppDist) / 6));
-    const lanePos = offsetRightLatLng(
-      pos.lat,
-      pos.lng,
-      pos.bearing,
-      sharedFactor * 3.2,
-    );
-
     let passedCount = 0;
     let nextStopId = line.stopIds[line.stopIds.length - 1];
     for (let i = 0; i < line.stopIds.length; i++) {
@@ -226,8 +197,8 @@ export function createSimulatedBusProvider() {
       lineId: b.lineId,
       routeGroup: line.routeGroup,
       color: line.color,
-      lat: lanePos.lat,
-      lng: lanePos.lng,
+      lat: pos.lat,
+      lng: pos.lng,
       bearing: pos.bearing,
       distAlong: b.distAlong,
       speedKmh: b.status === "en_route" ? Math.round(b.speedKmh) : 0,
@@ -398,7 +369,7 @@ export function findBestRoute({
       ? { walk: 4.5, transfer: 2 }
       : mode === "fewest_transfers"
         ? { walk: 1.5, transfer: 22 }
-        : { walk: 1.4, transfer: 5 };
+        : { walk: 1.4, transfer: 8 };
 
   const candidates = [];
 
