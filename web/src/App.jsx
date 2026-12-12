@@ -8,6 +8,7 @@ import {
   createSimulatedBusProvider,
   findBestRoute,
 } from "./engine/transitEngine";
+import { fetchWalkingRoute } from "./services/walkRouter";
 import presets from "./data/presets.json";
 
 export default function App() {
@@ -23,8 +24,8 @@ export default function App() {
   const [routeMode, setRouteMode] = useState("fastest");
   const [userLocation, setUserLocation] = useState(null);
   const [alertBanner, setAlertBanner] = useState(null);
+  const [walkPaths, setWalkPaths] = useState(null);
 
-  // Start swappable bus provider automatically on load
   useEffect(() => {
     const provider = createSimulatedBusProvider();
     providerRef.current = provider;
@@ -35,10 +36,113 @@ export default function App() {
     };
   }, []);
 
-  const route = useMemo(
+  const baseRoute = useMemo(
     () => findBestRoute({ origin, destination, buses, mode: routeMode }),
     [origin, destination, buses, routeMode],
   );
+
+  // Stable key for walking endpoints ONLY (prevents re-fetching on 500ms bus ticks)
+  const walkRequestKey = baseRoute
+    ? [
+        baseRoute.walkToStart.from.join(","),
+        baseRoute.walkToStart.to.join(","),
+        baseRoute.legs[1]?.transferWalk?.meters > 0
+          ? `${baseRoute.legs[1].transferWalk.from.join(",")}->${baseRoute.legs[1].transferWalk.to.join(",")}`
+          : "no-xfer",
+        baseRoute.walkFromEnd.from.join(","),
+        baseRoute.walkFromEnd.to.join(","),
+      ].join("|")
+    : null;
+
+  const baseRouteRef = useRef(baseRoute);
+  baseRouteRef.current = baseRoute;
+
+  useEffect(() => {
+    const current = baseRouteRef.current;
+    if (!walkRequestKey || !current) {
+      setWalkPaths(null);
+      return;
+    }
+
+    let cancelled = false;
+    const transferWalk = current.legs[1]?.transferWalk;
+
+    Promise.all([
+      fetchWalkingRoute(current.walkToStart.from, current.walkToStart.to),
+      transferWalk && transferWalk.meters > 0
+        ? fetchWalkingRoute(transferWalk.from, transferWalk.to)
+        : Promise.resolve(null),
+      fetchWalkingRoute(current.walkFromEnd.from, current.walkFromEnd.to),
+    ]).then(([toStart, transfer, fromEnd]) => {
+      if (!cancelled) {
+        setWalkPaths({ key: walkRequestKey, toStart, transfer, fromEnd });
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [walkRequestKey]);
+
+  const route = useMemo(() => {
+    if (!baseRoute) return null;
+    if (!walkPaths || walkPaths.key !== walkRequestKey) return baseRoute;
+
+    const walkToStart = walkPaths.toStart
+      ? {
+          ...baseRoute.walkToStart,
+          shape: walkPaths.toStart.shape,
+          meters: walkPaths.toStart.meters,
+          minutes: walkPaths.toStart.minutes,
+        }
+      : baseRoute.walkToStart;
+
+    const walkFromEnd = walkPaths.fromEnd
+      ? {
+          ...baseRoute.walkFromEnd,
+          shape: walkPaths.fromEnd.shape,
+          meters: walkPaths.fromEnd.meters,
+          minutes: walkPaths.fromEnd.minutes,
+        }
+      : baseRoute.walkFromEnd;
+
+    const legs = baseRoute.legs.map((leg, idx) => {
+      if (idx === 1 && leg.transferWalk && walkPaths.transfer) {
+        return {
+          ...leg,
+          transferWalk: {
+            ...leg.transferWalk,
+            shape: walkPaths.transfer.shape,
+            meters: walkPaths.transfer.meters,
+            minutes: walkPaths.transfer.minutes,
+          },
+        };
+      }
+      return leg;
+    });
+
+    const startDelta = walkToStart.minutes - baseRoute.walkToStart.minutes;
+    const endDelta = walkFromEnd.minutes - baseRoute.walkFromEnd.minutes;
+    const xferDelta =
+      legs[1]?.transferWalk && baseRoute.legs[1]?.transferWalk
+        ? legs[1].transferWalk.minutes - baseRoute.legs[1].transferWalk.minutes
+        : 0;
+
+    return {
+      ...baseRoute,
+      walkToStart,
+      walkFromEnd,
+      legs,
+      totalWalkMin: Math.max(
+        1,
+        baseRoute.totalWalkMin + startDelta + endDelta + xferDelta,
+      ),
+      totalMinutes: Math.max(
+        1,
+        baseRoute.totalMinutes + startDelta + endDelta + xferDelta,
+      ),
+    };
+  }, [baseRoute, walkPaths, walkRequestKey]);
 
   const selectedBus = useMemo(
     () => buses.find((b) => b.id === selectedBusId) || null,
@@ -156,6 +260,7 @@ export default function App() {
           setOrigin(null);
           setDestination(null);
           setPickMode(null);
+          setWalkPaths(null);
         }}
         route={route}
         routeMode={routeMode}

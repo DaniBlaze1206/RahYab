@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import L from "leaflet";
 import { Layers } from "lucide-react";
 import { TILE_PROVIDERS } from "../services/tileLayers";
-import { LINES, LINE_MAP, STOPS } from "../engine/transitEngine";
+import { LINES, LINE_MAP, STOPS, distMeters } from "../engine/transitEngine";
 
 const URMIA_CENTER = [37.5441, 45.0695];
 
@@ -79,7 +79,7 @@ function makeStepBadge(text, bg) {
   });
 }
 
-function makeWalkBadge(text) {
+function makeWalkBadge(text, bg = "rgba(15,23,42,0.92)") {
   return L.divIcon({
     className: "",
     iconSize: [0, 0],
@@ -87,7 +87,7 @@ function makeWalkBadge(text) {
     html: `<div style="
       transform:translateX(-50%);white-space:nowrap;
       padding:2px 7px;border-radius:9999px;
-      background:rgba(15,23,42,0.9);color:#fff;
+      background:${bg};color:#fff;
       border:1.5px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.25);
       font-family:'Vazirmatn Variable',sans-serif;font-size:10px;font-weight:700;
       direction:rtl;
@@ -95,8 +95,44 @@ function makeWalkBadge(text) {
   });
 }
 
-function midPoint(a, b) {
-  return [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+function polylineMidPoint(pts) {
+  if (!pts || pts.length === 0) return null;
+  if (pts.length === 1) return pts[0];
+
+  const cum = [0];
+  for (let i = 1; i < pts.length; i++) {
+    cum.push(cum[i - 1] + distMeters(pts[i - 1], pts[i]));
+  }
+  const half = cum[cum.length - 1] / 2;
+  for (let i = 1; i < pts.length; i++) {
+    if (cum[i] >= half) {
+      const span = cum[i] - cum[i - 1] || 1;
+      const t = (half - cum[i - 1]) / span;
+      return [
+        pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * t,
+        pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * t,
+      ];
+    }
+  }
+  return pts[Math.floor(pts.length / 2)];
+}
+
+function drawWalkPolyline(layer, pts, color) {
+  L.polyline(pts, {
+    color: "#FFFFFF",
+    weight: 7,
+    opacity: 0.9,
+    lineCap: "round",
+    lineJoin: "round",
+  }).addTo(layer);
+
+  L.polyline(pts, {
+    color,
+    weight: 4,
+    dashArray: "5 8",
+    lineCap: "round",
+    lineJoin: "round",
+  }).addTo(layer);
 }
 
 function getDefaultStopStyle(stop) {
@@ -163,6 +199,18 @@ export default function MapCanvas({
           .join("|"),
       ].join("||")
     : null;
+
+  // Redraw walking polylines once street-snapped footpath arrives, without re-running fitBounds
+  const walkShapeKey = route
+    ? [
+        route.walkToStart.shape?.length || 0,
+        route.walkToStart.meters,
+        route.legs[1]?.transferWalk?.shape?.length || 0,
+        route.legs[1]?.transferWalk?.meters || 0,
+        route.walkFromEnd.shape?.length || 0,
+        route.walkFromEnd.meters,
+      ].join(":")
+    : "";
 
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
@@ -369,26 +417,26 @@ export default function MapCanvas({
 
     const boundsPts = [];
 
-    L.polyline([activeRoute.walkToStart.from, activeRoute.walkToStart.to], {
-      color: "#0F172A",
-      weight: 4.5,
-      dashArray: "6 8",
-    }).addTo(layer);
-    boundsPts.push(activeRoute.walkToStart.from, activeRoute.walkToStart.to);
+    // 1. On-foot route: origin -> boarding stop
+    const startWalkPts =
+      activeRoute.walkToStart.shape?.length >= 2
+        ? activeRoute.walkToStart.shape
+        : [activeRoute.walkToStart.from, activeRoute.walkToStart.to];
+
+    drawWalkPolyline(layer, startWalkPts, "#0F172A");
+    startWalkPts.forEach((p) => boundsPts.push(p));
 
     if (activeRoute.walkToStart.meters >= 20) {
-      L.marker(
-        midPoint(activeRoute.walkToStart.from, activeRoute.walkToStart.to),
-        {
-          icon: makeWalkBadge(
-            `پیاده ${activeRoute.walkToStart.minutes} د (${activeRoute.walkToStart.meters}م)`,
-          ),
-          interactive: false,
-          zIndexOffset: 480,
-        },
-      ).addTo(layer);
+      L.marker(polylineMidPoint(startWalkPts), {
+        icon: makeWalkBadge(
+          `پیاده ${activeRoute.walkToStart.minutes} د (${activeRoute.walkToStart.meters}م)`,
+        ),
+        interactive: false,
+        zIndexOffset: 480,
+      }).addTo(layer);
     }
 
+    // 2. Active bus legs + on-foot transfer walk
     activeRoute.legs.forEach((leg, idx) => {
       L.polyline(leg.shapeSlice, {
         color: "#FFFFFF",
@@ -423,11 +471,24 @@ export default function MapCanvas({
       if (idx === 1 && leg.transferWalk) {
         const prevLeg = activeRoute.legs[0];
         if (leg.transferWalk.meters > 0) {
-          L.polyline([leg.transferWalk.from, leg.transferWalk.to], {
-            color: "#D97706",
-            weight: 4.5,
-            dashArray: "5 6",
-          }).addTo(layer);
+          const xferPts =
+            leg.transferWalk.shape?.length >= 2
+              ? leg.transferWalk.shape
+              : [leg.transferWalk.from, leg.transferWalk.to];
+
+          drawWalkPolyline(layer, xferPts, "#D97706");
+          xferPts.forEach((p) => boundsPts.push(p));
+
+          if (leg.transferWalk.meters >= 30) {
+            L.marker(polylineMidPoint(xferPts), {
+              icon: makeWalkBadge(
+                `پیاده تعویض خط ${leg.transferWalk.minutes} د (${leg.transferWalk.meters}م)`,
+                "rgba(180,83,9,0.95)",
+              ),
+              interactive: false,
+              zIndexOffset: 490,
+            }).addTo(layer);
+          }
         }
         L.marker(leg.transferWalk.to, {
           icon: makeStepBadge(
@@ -444,32 +505,34 @@ export default function MapCanvas({
       }
     });
 
+    // 3. Final alighting stop badge
     const lastLeg = activeRoute.legs[activeRoute.legs.length - 1];
     L.marker([lastLeg.alightStop.lat, lastLeg.alightStop.lng], {
       icon: makeStepBadge(`پیاده شدن: ${lastLeg.alightStop.name}`, "#059669"),
       zIndexOffset: 540,
     }).addTo(layer);
 
-    L.polyline([activeRoute.walkFromEnd.from, activeRoute.walkFromEnd.to], {
-      color: "#E11D48",
-      weight: 4.5,
-      dashArray: "6 8",
-    }).addTo(layer);
-    boundsPts.push(activeRoute.walkFromEnd.from, activeRoute.walkFromEnd.to);
+    // 4. On-foot route: alighting stop -> destination
+    const endWalkPts =
+      activeRoute.walkFromEnd.shape?.length >= 2
+        ? activeRoute.walkFromEnd.shape
+        : [activeRoute.walkFromEnd.from, activeRoute.walkFromEnd.to];
+
+    drawWalkPolyline(layer, endWalkPts, "#E11D48");
+    endWalkPts.forEach((p) => boundsPts.push(p));
 
     if (activeRoute.walkFromEnd.meters >= 20) {
-      L.marker(
-        midPoint(activeRoute.walkFromEnd.from, activeRoute.walkFromEnd.to),
-        {
-          icon: makeWalkBadge(
-            `پیاده ${activeRoute.walkFromEnd.minutes} د (${activeRoute.walkFromEnd.meters}م)`,
-          ),
-          interactive: false,
-          zIndexOffset: 480,
-        },
-      ).addTo(layer);
+      L.marker(polylineMidPoint(endWalkPts), {
+        icon: makeWalkBadge(
+          `پیاده ${activeRoute.walkFromEnd.minutes} د (${activeRoute.walkFromEnd.meters}م)`,
+          "rgba(190,18,60,0.92)",
+        ),
+        interactive: false,
+        zIndexOffset: 480,
+      }).addTo(layer);
     }
 
+    // 5. Origin & destination pins
     L.marker(activeRoute.walkToStart.from, {
       icon: makePinIcon("مبدأ", "#0F172A"),
       zIndexOffset: 570,
@@ -480,6 +543,7 @@ export default function MapCanvas({
       zIndexOffset: 570,
     }).addTo(layer);
 
+    // 6. Wrong nearby stop warning
     if (activeRoute.ignoredNearbyStop) {
       const { stop, meters } = activeRoute.ignoredNearbyStop;
       L.circleMarker([stop.lat, stop.lng], {
@@ -505,7 +569,7 @@ export default function MapCanvas({
         maxZoom: 15,
       });
     }
-  }, [routeKey]);
+  }, [routeKey, walkShapeKey]);
 
   useEffect(() => {
     const layer = userLayerRef.current;
