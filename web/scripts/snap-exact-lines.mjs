@@ -107,7 +107,13 @@ const KML_LINES = [
       { id: "S25", name: "ایستگاه مرکز", lat: 37.55316, lng: 45.07657 },
       { id: "S26", name: "ایستگاه طالقانی", lat: 37.55733, lng: 45.08162 },
       { id: "S27", name: "ایستگاه صمدزاده", lat: 37.56035, lng: 45.08557 },
-      { id: "S28", name: "ایستگاه فلکه جیران", lat: 37.56216, lng: 45.08784 },
+      {
+        id: "S28",
+        name: "ایستگاه فلکه جیران",
+        lat: 37.56216,
+        lng: 45.08784,
+        skipReturn: true,
+      },
       { id: "S29", name: "ایستگاه هفت‌تیر", lat: 37.56263, lng: 45.09412 },
       { id: "S30", name: "ایستگاه ترمینال", lat: 37.56289, lng: 45.09767 },
     ],
@@ -151,7 +157,7 @@ function bearingDeg(a, b) {
   return (toDeg(Math.atan2(y, x)) + 360) % 360;
 }
 
-// Positive meters = right of travel bearing; negative meters = left (inward toward boulevard median)
+// Positive = right of travel bearing; negative = left of travel bearing
 function offsetRightByBearing(pt, bearing, meters) {
   if (!meters) return pt;
   const rad = (bearing * Math.PI) / 180;
@@ -263,7 +269,6 @@ function offsetPointRight(pts, idx, meters) {
   ];
 }
 
-// Small 2.2m lane separation ONLY on single-centerline streets (0m on divided boulevards & roundabouts)
 function adaptiveOffsetRight(pts, oppPts, maxMeters = 2.2) {
   if (pts.length < 2) return pts;
   return pts.map((pt, idx) => {
@@ -326,27 +331,39 @@ function appendSegment(target, seg) {
   }
 }
 
-async function fetchOsrmPair(profile, a, b, bearingA = null, bearingB = null) {
+async function fetchOsrmPair(
+  profile,
+  a,
+  b,
+  bearingA = null,
+  bearingB = null,
+  snapMode = "tight",
+) {
   const baseUrl = ROUTERS[profile];
-  const attempts =
-    profile === "car" && bearingA !== null && bearingB !== null
-      ? [85, null]
-      : [null];
+  let extra = "";
 
-  for (const tol of attempts) {
-    const extra =
-      tol !== null
-        ? `&bearings=${bearingA},${tol};${bearingB},${tol}&radiuses=85;85`
-        : "";
-    const straightFlag = profile === "foot" ? "" : "&continue_straight=true";
-    const url =
-      `${baseUrl}/${a[1]},${a[0]};${b[1]},${b[0]}` +
-      `?overview=full&geometries=geojson&steps=true${straightFlag}${extra}`;
+  if (profile === "car" && bearingA !== null && bearingB !== null) {
+    if (snapMode === "tight") {
+      extra = `&bearings=${bearingA},85;${bearingB},85&radiuses=120;120`;
+    } else if (snapMode === "wide") {
+      extra = `&bearings=${bearingA},85;${bearingB},85&radiuses=1500;1500`;
+    }
+  }
 
+  const straightFlag = profile === "foot" ? "" : "&continue_straight=true";
+  const url =
+    `${baseUrl}/${a[1]},${a[0]};${b[1]},${b[0]}` +
+    `?overview=full&geometries=geojson&steps=true${straightFlag}${extra}`;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const res = await fetch(url, {
         headers: { "User-Agent": "RahyabUrmiaDemo/1.0" },
       });
+      if (res.status === 429 || res.status >= 500) {
+        await sleep(800);
+        continue;
+      }
       const data = await res.json();
       if (
         data.code === "Ok" &&
@@ -364,6 +381,7 @@ async function fetchOsrmPair(profile, a, b, bearingA = null, bearingB = null) {
 
         let frontageMeters = 0;
         let alleyMeters = 0;
+        let namedMeters = 0;
         for (const st of steps) {
           const name = (st.name || "").trim();
           const dist = st.distance || 0;
@@ -372,8 +390,9 @@ async function fetchOsrmPair(profile, a, b, bearingA = null, bearingB = null) {
             frontageMeters += dist;
           } else if (ALLEY_RE.test(name)) {
             alleyMeters += dist;
+          } else if (name) {
+            namedMeters += dist;
           } else if (
-            !name &&
             dist < 420 &&
             st.maneuver?.type !== "roundabout" &&
             st.maneuver?.type !== "rotary"
@@ -389,55 +408,145 @@ async function fetchOsrmPair(profile, a, b, bearingA = null, bearingB = null) {
           ]),
         );
         return {
+          ok: true,
           profile,
+          snapMode,
           shape,
           len: polylineLength(shape),
           hasRoundabout,
           pushingBike,
           frontageMeters: Math.round(frontageMeters),
           alleyMeters: Math.round(alleyMeters),
+          namedMeters: Math.round(namedMeters),
         };
       }
-    } catch {
-      // try fallback
+      return { ok: false, code: data.code || `HTTP_${res.status}` };
+    } catch (err) {
+      if (attempt === 1) return { ok: false, code: err?.name || "FETCH_ERR" };
+      await sleep(600);
     }
-    await sleep(220);
   }
-  return null;
+  return { ok: false, code: "RETRY_FAIL" };
 }
 
-function scoreOutboundCandidate(cand) {
-  return cand.len + cand.frontageMeters * 18 + cand.alleyMeters * 10;
-}
+async function buildShortConnector(fromPt, toPt) {
+  const gap = distMeters(fromPt, toPt);
+  if (gap <= 25) return [fromPt, toPt];
 
-function isValidRoadSegment(cand, a, b, straight) {
-  if (!cand || cand.shape.length < 2) return false;
-  if (
-    distMeters(a, cand.shape[0]) > 75 ||
-    distMeters(b, cand.shape[cand.shape.length - 1]) > 75
-  ) {
-    return false;
+  for (const profile of ["foot", "bike"]) {
+    const conn = await fetchOsrmPair(profile, fromPt, toPt, null, null, "free");
+    await sleep(250);
+    if (
+      conn?.ok &&
+      distMeters(fromPt, conn.shape[0]) <= 120 &&
+      distMeters(toPt, conn.shape[conn.shape.length - 1]) <= 120 &&
+      conn.len <= gap * 2.5 + 80
+    ) {
+      const merged = [fromPt];
+      appendSegment(merged, conn.shape);
+      appendSegment(merged, [toPt]);
+      return merged;
+    }
   }
 
-  const maxRatio =
-    straight < 400
-      ? 1.65
-      : straight < 1800
+  return subdivideStraight(fromPt, toPt, 45);
+}
+
+async function attachEndpointConnectors(
+  shape,
+  startPt,
+  endPt,
+  minGapToConnect = 30,
+) {
+  const result = [];
+
+  if (distMeters(startPt, shape[0]) > minGapToConnect) {
+    const startConn = await buildShortConnector(startPt, shape[0]);
+    appendSegment(result, startConn);
+  }
+
+  appendSegment(result, shape);
+
+  if (distMeters(shape[shape.length - 1], endPt) > minGapToConnect) {
+    const endConn = await buildShortConnector(shape[shape.length - 1], endPt);
+    appendSegment(result, endConn);
+  }
+
+  return removeHairpinSpikes(result);
+}
+
+function scoreOutboundCandidate(cand, a, b, isLongHighway) {
+  const endSnap =
+    distMeters(a, cand.shape[0]) +
+    distMeters(b, cand.shape[cand.shape.length - 1]);
+  const unnamedPenalty = isLongHighway
+    ? Math.max(0, cand.len - cand.namedMeters) * 0.4
+    : 0;
+  const pushPenalty = cand.pushingBike ? 150 : 0;
+  return (
+    cand.len +
+    endSnap * 1.1 +
+    unnamedPenalty +
+    pushPenalty +
+    cand.frontageMeters * 18 +
+    cand.alleyMeters * 10
+  );
+}
+
+function checkRoadSegment(cand, a, b, straight) {
+  if (!cand || !cand.ok || cand.shape.length < 2) {
+    return { valid: false, reason: cand?.code || "NO_DATA" };
+  }
+
+  const isLongHighway = straight > 2500;
+  const startSnap = distMeters(a, cand.shape[0]);
+  const endSnap = distMeters(b, cand.shape[cand.shape.length - 1]);
+  const maxEndSnap = isLongHighway
+    ? Math.min(1650, straight * 0.2)
+    : cand.profile === "car"
+      ? 110
+      : 180;
+
+  if (startSnap > maxEndSnap || endSnap > maxEndSnap) {
+    return {
+      valid: false,
+      reason: `SNAP(${Math.round(startSnap)}m/${Math.round(endSnap)}m)`,
+    };
+  }
+  if (isLongHighway && cand.len < straight * 0.65) {
+    return { valid: false, reason: `SHORT(${Math.round(cand.len)}m)` };
+  }
+
+  const maxRatio = isLongHighway
+    ? 1.65
+    : straight < 550
+      ? cand.profile === "car"
+        ? 1.7
+        : 2.5
+      : cand.profile === "car"
         ? cand.hasRoundabout
           ? 1.55
           : 1.48
-        : 1.45;
-  if (cand.len > straight * maxRatio + 50) return false;
+        : 2.2;
 
-  const maxAllowedDev =
-    straight < 1800
-      ? Math.max(150, straight * 0.36)
-      : Math.max(450, straight * 0.35);
+  if (cand.len > straight * maxRatio + 60) {
+    return {
+      valid: false,
+      reason: `RATIO(${(cand.len / straight).toFixed(2)}x)`,
+    };
+  }
+
+  const maxAllowedDev = isLongHighway
+    ? Math.max(1200, straight * 0.35)
+    : Math.max(180, straight * 0.42);
 
   for (const pt of cand.shape) {
-    if (pointToSegmentDistMeters(pt, a, b) > maxAllowedDev) return false;
+    const dev = pointToSegmentDistMeters(pt, a, b);
+    if (dev > maxAllowedDev) {
+      return { valid: false, reason: `DEV(${Math.round(dev)}m)` };
+    }
   }
-  return true;
+  return { valid: true };
 }
 
 async function routeOutboundSegment(stopA, stopB) {
@@ -446,24 +555,60 @@ async function routeOutboundSegment(stopA, stopB) {
   const straight = distMeters(a, b);
   if (straight < 20) return [a, b];
 
+  const isLongHighway = straight > 2500;
   const hdg = Math.round(bearingDeg(a, b)) % 360;
   const revHdg = (hdg + 180) % 360;
 
   let best = null;
-  const consider = (cand) => {
-    if (!isValidRoadSegment(cand, a, b, straight)) return;
-    if (!best || scoreOutboundCandidate(cand) < scoreOutboundCandidate(best)) {
+  const rejects = [];
+  const consider = (cand, label) => {
+    const chk = checkRoadSegment(cand, a, b, straight);
+    if (!chk.valid) {
+      rejects.push(`${label}:${chk.reason}`);
+      return;
+    }
+    if (
+      !best ||
+      scoreOutboundCandidate(cand, a, b, isLongHighway) <
+        scoreOutboundCandidate(best, a, b, isLongHighway)
+    ) {
       best = cand;
     }
   };
 
-  // 1. Standard OSRM car routing from exact pins
-  const carFwd = await fetchOsrmPair("car", a, b, hdg, hdg);
-  await sleep(220);
-  consider(carFwd);
+  // 1. Tight directional car snap
+  const carTight = await fetchOsrmPair("car", a, b, hdg, hdg, "tight");
+  await sleep(240);
+  consider(carTight, "carTight");
 
-  // 2. If it snapped onto a white frontage road (کنارگذر) or alley, nudge endpoints inward onto the yellow boulevard
-  if (!best || best.frontageMeters > 15 || best.alleyMeters > 40) {
+  // 2. Unconstrained car snap
+  if (!best || best.frontageMeters > 15) {
+    const carFree = await fetchOsrmPair("car", a, b, null, null, "free");
+    await sleep(240);
+    consider(carFree, "carFree");
+  }
+
+  // 3. Long highway probe (escapes gated campuses like Urmia University onto بلوار ابراهیم‌زاده)
+  if (isLongHighway && (!best || best.namedMeters < best.len * 0.5)) {
+    for (const shiftA of [-550, -850, -1150, 550]) {
+      const aProbe = offsetRightByBearing(a, hdg, shiftA);
+      const probe = await fetchOsrmPair("car", aProbe, b, hdg, hdg, "wide");
+      await sleep(260);
+      consider(probe, `carProbe(${shiftA})`);
+      if (
+        best &&
+        best.namedMeters > best.len * 0.65 &&
+        best.len < straight * 1.25
+      )
+        break;
+    }
+  }
+
+  // 4. For city boulevards that snapped onto a white کنارگذر, nudge endpoints inward onto the yellow carriageway
+  if (
+    !isLongHighway &&
+    (!best || best.frontageMeters > 15 || best.alleyMeters > 40)
+  ) {
     const nudgePairs = [
       [-14, -14],
       [-22, -22],
@@ -476,59 +621,75 @@ async function routeOutboundSegment(stopA, stopB) {
     for (const [sA, sB] of nudgePairs) {
       const aNudge = offsetRightByBearing(a, hdg, sA);
       const bNudge = offsetRightByBearing(b, hdg, sB);
-      const cand = await fetchOsrmPair("car", aNudge, bNudge, hdg, hdg);
-      await sleep(220);
-      consider(cand);
+      const cand = await fetchOsrmPair(
+        "car",
+        aNudge,
+        bNudge,
+        hdg,
+        hdg,
+        "tight",
+      );
+      await sleep(240);
+      consider(cand, "carNudge");
       if (best && best.frontageMeters === 0 && best.alleyMeters === 0) break;
     }
   }
 
-  // 3. Reversed car check for one-way downtown avenues
+  // 5. Reversed car check for one-way downtown streets
   if (
-    !best ||
-    best.frontageMeters > 15 ||
-    (!best.hasRoundabout && best.len > straight * 1.12)
+    !isLongHighway &&
+    (!best ||
+      best.frontageMeters > 15 ||
+      (!best.hasRoundabout && best.len > straight * 1.12))
   ) {
-    const carRev = await fetchOsrmPair("car", b, a, revHdg, revHdg);
-    await sleep(220);
-    if (carRev) {
-      consider({ ...carRev, shape: [...carRev.shape].reverse() });
-    }
+    const carRev = await fetchOsrmPair("car", b, a, revHdg, revHdg, "tight");
+    await sleep(240);
+    if (carRev?.ok)
+      consider({ ...carRev, shape: [...carRev.shape].reverse() }, "carRev");
   }
 
-  // 4. Bike/Foot road fallback for campus gates & bus-only downtown streets
+  // 6. Bike / Foot road fallback (for inner campus roads & bus-only downtown corridors)
   if (!best) {
-    const bikeFwd = await fetchOsrmPair("bike", a, b);
-    await sleep(240);
-    if (bikeFwd && !bikeFwd.pushingBike) consider(bikeFwd);
+    const bikeFwd = await fetchOsrmPair("bike", a, b, null, null, "free");
+    await sleep(300);
+    consider(bikeFwd, "bikeFwd");
 
     if (!best) {
-      const bikeRev = await fetchOsrmPair("bike", b, a);
-      await sleep(240);
-      if (bikeRev)
-        consider({ ...bikeRev, shape: [...bikeRev.shape].reverse() });
+      const bikeRev = await fetchOsrmPair("bike", b, a, null, null, "free");
+      await sleep(300);
+      if (bikeRev?.ok)
+        consider(
+          { ...bikeRev, shape: [...bikeRev.shape].reverse() },
+          "bikeRev",
+        );
     }
 
     if (!best) {
-      const footFwd = await fetchOsrmPair("foot", a, b);
-      await sleep(240);
-      consider(footFwd);
+      const footFwd = await fetchOsrmPair("foot", a, b, null, null, "free");
+      await sleep(300);
+      consider(footFwd, "footFwd");
     }
   }
 
   if (best) {
     stats[best.profile] += 1;
+    const finalShape = await attachEndpointConnectors(
+      best.shape,
+      a,
+      b,
+      isLongHighway ? 35 : 85,
+    );
     const tag =
       best.frontageMeters > 0 ? `, کنارگذر:${best.frontageMeters}m` : "";
     console.log(
-      `    [OUT ${best.profile.toUpperCase().padEnd(4)}] ${stopA.id} -> ${stopB.id} (${Math.round(straight)}m, ${(best.len / straight).toFixed(2)}x${best.hasRoundabout ? ", roundabout" : ""}${tag})`,
+      `    [OUT ${best.profile.toUpperCase().padEnd(4)}/${best.snapMode.padEnd(5)}] ${stopA.id} -> ${stopB.id} (${Math.round(straight)}m, ${(best.len / straight).toFixed(2)}x${best.hasRoundabout ? ", roundabout" : ""}${tag})`,
     );
-    return best.shape;
+    return finalShape;
   }
 
   stats.straight += 1;
   console.warn(
-    `    [OUT STRAIGHT!] ${stopA.id} -> ${stopB.id} (${Math.round(straight)}m)`,
+    `    [OUT STRAIGHT!] ${stopA.id} -> ${stopB.id} (${Math.round(straight)}m) | ${rejects.slice(0, 6).join(", ")}`,
   );
   return subdivideStraight(a, b, 45);
 }
@@ -542,38 +703,40 @@ function getOutboundSliceReversed(outShape, stopFrom, stopTo) {
   return pFrom.idx > pTo.idx ? slice.reverse() : slice;
 }
 
-// Routes RETURN legally on yellow main roads (never white کنارگذر or alleys, clean around roundabouts)
+// Routes RETURN legally on yellow main roads & northbound highways (never white کنارگذر or alleys)
 async function buildReturnShape(revStops, outShape) {
   const outCum = cumulativeDistances(outShape);
   const outProj = revStops.map((s) => nearestOnShape([s.lat, s.lng], outShape));
 
   const evaluateReturnCandidate = (cand, fromIdx, toIdx) => {
-    if (!cand || cand.shape.length < 2) return null;
+    if (!cand || !cand.ok || cand.shape.length < 2) return null;
     const fromStop = revStops[fromIdx];
     const toStop = revStops[toIdx];
     const straight = distMeters(
       [fromStop.lat, fromStop.lng],
       [toStop.lat, toStop.lng],
     );
+    const isLongHighway = straight > 2500;
     const outSliceLen = Math.abs(
       outCum[outProj[fromIdx].idx] - outCum[outProj[toIdx].idx],
     );
 
-    if (distMeters([fromStop.lat, fromStop.lng], cand.shape[0]) > 95)
-      return null;
-    if (
-      distMeters([toStop.lat, toStop.lng], cand.shape[cand.shape.length - 1]) >
-      95
-    )
-      return null;
+    const maxEndSnap = isLongHighway ? Math.min(1650, straight * 0.2) : 110;
+    const startSnap = distMeters([fromStop.lat, fromStop.lng], cand.shape[0]);
+    const endSnap = distMeters(
+      [toStop.lat, toStop.lng],
+      cand.shape[cand.shape.length - 1],
+    );
+    if (startSnap > maxEndSnap || endSnap > maxEndSnap) return null;
+    if (isLongHighway && cand.len < straight * 0.65) return null;
 
-    const maxCorridorDrift = straight < 2000 ? 75 : 220;
+    const maxCorridorDrift = straight < 2000 ? 75 : 350;
     const maxDrift = maxDistToPolyline(cand.shape, outShape);
     if (maxDrift > maxCorridorDrift) return null;
 
     const maxAllowedLen = Math.max(
-      outSliceLen * 1.24 + 90,
-      straight * 1.38 + 60,
+      outSliceLen * 1.28 + 120,
+      straight * 1.55 + 80,
     );
     if (cand.len > maxAllowedLen) return null;
 
@@ -583,9 +746,9 @@ async function buildReturnShape(revStops, outShape) {
         return null;
     }
 
-    // Strongly prefer main yellow boulevards (frontageMeters === 0) over white کنارگذر lanes
     const score =
       cand.len +
+      (startSnap + endSnap) * 1.1 +
       maxDrift * 3.5 +
       cand.frontageMeters * 18 +
       cand.alleyMeters * 10;
@@ -594,10 +757,10 @@ async function buildReturnShape(revStops, outShape) {
   };
 
   const queryReturnHop = async (fromIdx, toIdx) => {
-    // Anchor from the ALREADY-CLEANED yellow outbound road (not raw sidewalk KML pins)
-    // so a 12-20m right shift lands directly on the opposite yellow carriageway without overshooting to کنارگذر
     const aBase = outProj[fromIdx].pt;
     const bBase = outProj[toIdx].pt;
+    const straight = distMeters(aBase, bBase);
+    const isLongHighway = straight > 2500;
 
     const hdgA =
       Math.round(
@@ -610,6 +773,12 @@ async function buildReturnShape(revStops, outShape) {
       Math.round(bearingDeg(outProj[Math.max(0, toIdx - 1)].pt, bBase)) % 360;
 
     let best = null;
+    const consider = (cand) => {
+      const scored = evaluateReturnCandidate(cand, fromIdx, toIdx);
+      if (scored && (!best || scored.score < best.score)) {
+        best = scored;
+      }
+    };
 
     for (const shiftM of [14, 20, 8, 26, 0]) {
       const aPt =
@@ -617,30 +786,52 @@ async function buildReturnShape(revStops, outShape) {
       const bPt =
         shiftM > 0 ? offsetRightByBearing(bBase, hdgB, shiftM) : bBase;
 
-      const cand = await fetchOsrmPair("car", aPt, bPt, hdgA, hdgB);
-      await sleep(220);
+      const cand = await fetchOsrmPair("car", aPt, bPt, hdgA, hdgB, "tight");
+      await sleep(240);
+      consider(cand);
 
-      const scored = evaluateReturnCandidate(cand, fromIdx, toIdx);
-      if (scored && (!best || scored.score < best.score)) {
-        best = scored;
-        if (
-          best.maxDrift <= 42 &&
-          best.frontageMeters === 0 &&
-          best.alleyMeters === 0
-        ) {
-          break;
-        }
+      if (
+        best &&
+        best.maxDrift <= 42 &&
+        best.frontageMeters === 0 &&
+        best.alleyMeters === 0
+      ) {
+        break;
+      }
+    }
+
+    // Long northbound highway probe (e.g. S06 -> S05 up بلوار ابراهیم‌زاده to Urmia University gate)
+    if (isLongHighway && !best) {
+      const aHighway = offsetRightByBearing(aBase, hdgA, 18);
+      for (const shiftB of [18, 550, 850, 1150, -550]) {
+        const bProbe = offsetRightByBearing(bBase, hdgB, shiftB);
+        const probe = await fetchOsrmPair(
+          "car",
+          aHighway,
+          bProbe,
+          hdgA,
+          hdgB,
+          "wide",
+        );
+        await sleep(260);
+        consider(probe);
+        if (best && best.maxDrift <= 120) break;
       }
     }
 
     if (!best) {
       const aPt = offsetRightByBearing(aBase, hdgA, 14);
       const bPt = offsetRightByBearing(bBase, hdgB, 14);
-      const bikeCand = await fetchOsrmPair("bike", aPt, bPt);
-      await sleep(240);
-      if (bikeCand && !bikeCand.pushingBike) {
-        best = evaluateReturnCandidate(bikeCand, fromIdx, toIdx);
-      }
+      const bikeCand = await fetchOsrmPair(
+        "bike",
+        aPt,
+        bPt,
+        null,
+        null,
+        "free",
+      );
+      await sleep(280);
+      if (bikeCand?.ok && !bikeCand.pushingBike) consider(bikeCand);
     }
 
     return best;
@@ -671,7 +862,13 @@ async function buildReturnShape(revStops, outShape) {
     }
 
     if (accepted) {
-      appendSegment(inShape, accepted.shape);
+      const hopShape = await attachEndpointConnectors(
+        accepted.shape,
+        [revStops[i].lat, revStops[i].lng],
+        [revStops[nextI].lat, revStops[nextI].lng],
+        110,
+      );
+      appendSegment(inShape, hopShape);
       stats[accepted.profile] += 1;
       const tag =
         accepted.frontageMeters > 0
@@ -735,13 +932,14 @@ for (const def of KML_LINES) {
   const outShape = adaptiveOffsetRight(cleanOutShape, cleanInShape, 2.2);
   const inShape = adaptiveOffsetRight(cleanInShape, cleanOutShape, 2.2);
 
-  // Paired opposite-side return stops strictly along the return curb of the yellow main road
+  // Paired opposite-side return stops strictly along the return curb
   const inStopIds = [];
   let minIdx = 0;
 
   for (const s of revStops) {
     const proj = nearestOnShape([s.lat, s.lng], inShape, minIdx);
     minIdx = proj.idx;
+    if (s.skipReturn) continue;
     const oppCurb = offsetPointRight(inShape, proj.idx, 3.8);
     const retId = `${s.id}-R`;
     inStopIds.push(retId);
@@ -816,6 +1014,21 @@ const presets = [
   },
   {
     id: "P3",
+    label: "کاشانی ← ترمینال",
+    badge: "تست حالت برفی و ایستگاه اشتباه",
+    origin: {
+      name: "خیابان کاشانی (نزدیک کاشانی ۲)",
+      lat: 37.53885,
+      lng: 45.0707,
+    },
+    destination: {
+      name: "پایانه مسافربری (ترمینال)",
+      lat: 37.56289,
+      lng: 45.09767,
+    },
+  },
+  {
+    id: "P4",
     label: "فلکه فردوسی ← ترمینال",
     badge: "۱ تعویض خط در ایالت",
     origin: { name: "نزدیک فلکه فردوسی", lat: 37.5162, lng: 45.0721 },
@@ -845,5 +1058,5 @@ console.log(
   `OSRM Car: ${stats.car} | OSM Bike: ${stats.bike} | OSM Foot: ${stats.foot} | Mirrored 1-way: ${stats.mirrored} | Straight Fallbacks: ${stats.straight}`,
 );
 console.log(
-  `Done! Saved ${allStops.length} stops and ${allLines.length} main-road lines.`,
+  `Done! Saved ${allStops.length} stops and ${allLines.length} road-locked lines.`,
 );
